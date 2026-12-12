@@ -4,7 +4,7 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
-VERSION=3.3.3
+GOST_VERSION=3.3.3
 SERVICE=socks5-gost
 BIN=/usr/local/bin/socks5-gost
 CONFIG_DIR=/etc/socks5-gost
@@ -120,9 +120,14 @@ require_platform() {
     require_root
     [ "$(uname -s)" = Linux ] || die '仅支持 Linux。'
     [ -r /etc/os-release ] || die '找不到 /etc/os-release。'
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    case "$ID" in
+    # Source the OS metadata in a subshell so its variables cannot overwrite
+    # installer settings (Ubuntu defines VERSION, among other names).
+    platform_id=$(
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        printf '%s' "$ID"
+    )
+    case "$platform_id" in
         alpine)
             if ! command -v rc-service >/dev/null || ! command -v rc-update >/dev/null; then
                 die '需要 OpenRC。'
@@ -130,7 +135,9 @@ require_platform() {
             MANAGER=openrc
             ;;
         debian|ubuntu)
-            command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die '需要正在运行的 systemd。'
+            if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then
+                die '需要正在运行的 systemd。'
+            fi
             MANAGER=systemd
             ;;
         *) die '支持 Debian/Ubuntu（systemd）和 Alpine（OpenRC）。' ;;
@@ -151,7 +158,9 @@ install_dependencies() {
 
 assert_clean_install() {
     for target in "$BIN" "$CONFIG_DIR" "$UNIT" "$INIT"; do
-        [ ! -e "$target" ] && [ ! -L "$target" ] || die "目标已经存在：$target；请先查看状态或备份卸载。"
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            die "目标已经存在：$target；请先查看状态或备份卸载。"
+        fi
     done
     if id "$SERVICE" >/dev/null 2>&1; then
         home_dir=$(getent passwd "$SERVICE" | cut -d: -f6)
@@ -162,13 +171,15 @@ assert_clean_install() {
 download_binary() {
     WORK_DIR=$(mktemp -d /tmp/socks5-gost-download.XXXXXXXX)
     chmod 0700 "$WORK_DIR"
-    filename="gost_${VERSION}_linux_${ARCH}.tar.gz"
-    say "下载并校验 gost v$VERSION ($ARCH)…"
+    filename="gost_${GOST_VERSION}_linux_${ARCH}.tar.gz"
+    say "下载并校验 gost v$GOST_VERSION ($ARCH)…"
     curl --proto '=https' --proto-redir '=https' -fL --retry 3 --connect-timeout 15 --max-time 300 \
-        "https://github.com/go-gost/gost/releases/download/v${VERSION}/${filename}" -o "$WORK_DIR/archive.tar.gz"
+        "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/${filename}" -o "$WORK_DIR/archive.tar.gz"
     verify_archive "$WORK_DIR/archive.tar.gz" "$(asset_hash "$ARCH")" || die 'SHA-256 校验失败，未安装程序。'
     tar -xzf "$WORK_DIR/archive.tar.gz" -C "$WORK_DIR" gost
-    [ -f "$WORK_DIR/gost" ] && [ ! -L "$WORK_DIR/gost" ] || die '归档中没有普通 gost 文件。'
+    if [ ! -f "$WORK_DIR/gost" ] || [ -L "$WORK_DIR/gost" ]; then
+        die '归档中没有普通 gost 文件。'
+    fi
     chmod 0755 "$WORK_DIR/gost"
     "$WORK_DIR/gost" -V
 }
@@ -279,7 +290,7 @@ publish_install() {
     stage_dir="$WORK_DIR/config-stage"
     mkdir -m 0700 "$stage_dir"
     printf 'format=1\nmanager=%s\nbind=%s\nport=%s\nuser=%s\nversion=%s\n' \
-        "$MANAGER" "$BIND" "$PORT" "$USERNAME" "$VERSION" > "$stage_dir/install.meta"
+        "$MANAGER" "$BIND" "$PORT" "$USERNAME" "$GOST_VERSION" > "$stage_dir/install.meta"
     render_config "$BIND" "$PORT" "$USERNAME" "$PASSWORD" > "$stage_dir/config.json"
     chown root:"$SERVICE" "$stage_dir" "$stage_dir/config.json"
     chmod 0750 "$stage_dir"
@@ -327,7 +338,7 @@ install_proxy() {
     fi
     validate_user "$USERNAME" || die '用户名需为 1–32 位字母、数字、点、下划线或短横线。'
     if [ -n "$PASSWORD_FILE" ]; then
-        [ -f "$PASSWORD_FILE" ] && [ -r "$PASSWORD_FILE" ] || die '密码文件不可读。'
+        if [ ! -f "$PASSWORD_FILE" ] || [ ! -r "$PASSWORD_FILE" ]; then die '密码文件不可读。'; fi
         [ "$(wc -c < "$PASSWORD_FILE")" -le 129 ] || die '密码文件过长。'
         PASSWORD=$(cat "$PASSWORD_FILE")
     else read_password; fi
@@ -348,7 +359,7 @@ install_proxy() {
 
 require_install() {
     require_platform
-    [ -f "$STATE" ] && [ ! -L "$CONFIG_DIR" ] || die '未检测到本安装器的安装记录。'
+    if [ ! -f "$STATE" ] || [ -L "$CONFIG_DIR" ]; then die '未检测到本安装器的安装记录。'; fi
     grep -qx 'format=1' "$STATE" || die '安装记录格式不匹配。'
     grep -qx "manager=$MANAGER" "$STATE" || die '安装记录与当前服务管理器不匹配。'
 }
@@ -450,7 +461,7 @@ main() {
             [ "$#" -eq 0 ] || die '此命令不接受额外参数。'
             case "$command" in
                 status) status_proxy ;; restart) restart_proxy ;; logs) logs_proxy ;;
-                version) say "socks5-installer / gost $VERSION" ;;
+                version) say "socks5-installer / gost $GOST_VERSION" ;;
                 help|--help) usage ;;
                 menu)
                     [ -t 0 ] || die '请在终端交互运行，或指定 install/status 等子命令。'
