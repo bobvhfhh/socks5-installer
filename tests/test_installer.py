@@ -23,6 +23,17 @@ def run_shell(code, *args):
 
 
 class InstallerTests(unittest.TestCase):
+    def run_package_manager(self, manager, body):
+        stub_dir = ROOT / ".test-artifacts" / secrets.token_hex(8)
+        stub_dir.mkdir(parents=True)
+        executable = stub_dir / ("apt-get" if manager == "systemd" else "apk")
+        executable.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        executable.chmod(0o755)
+        return run_shell(
+            'MANAGER=$2; bin_path=$(cd "$1" && pwd); PATH="$bin_path:$PATH"; '
+            'export PATH; install_dependencies', stub_dir.as_posix(), manager,
+        )
+
     def check(self, function, value, valid):
         result = run_shell(f'{function} "$1"', value)
         self.assertEqual(result.returncode == 0, valid, result.stderr)
@@ -128,12 +139,9 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotIn("MUTATED", result.stdout)
 
     def test_dependency_progress_is_visible_before_package_manager_runs(self):
-        for manager, command in (("systemd", "apt-get"), ("openrc", "apk")):
+        for manager in ("systemd", "openrc"):
             with self.subTest(manager=manager):
-                result = run_shell(
-                    f'MANAGER={manager}; {command}() {{ echo PACKAGE_PROGRESS; return 23; }}; '
-                    'install_dependencies'
-                )
+                result = self.run_package_manager(manager, 'echo PACKAGE_PROGRESS; exit 23')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("正在检查并安装依赖", result.stdout)
                 self.assertIn("PACKAGE_PROGRESS", result.stdout)
@@ -142,15 +150,11 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("失败", result.stderr)
 
     def test_package_index_failure_stops_before_package_install(self):
-        result = run_shell('''
-MANAGER=systemd
-apt-get() {
-    case "$*" in
-        *update*) echo INDEX_FAILED; return 23 ;;
-        *install*) echo INSTALL_MUST_NOT_RUN ;;
-    esac
-}
-install_dependencies
+        result = self.run_package_manager("systemd", '''
+case "$*" in
+    *update*) echo INDEX_FAILED; exit 23 ;;
+    *install*) echo INSTALL_MUST_NOT_RUN ;;
+esac
 ''')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("INDEX_FAILED", result.stdout)
