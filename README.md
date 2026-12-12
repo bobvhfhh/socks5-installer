@@ -1,6 +1,6 @@
 # SOCKS5 一键安装与管理
 
-在 VPS 上部署带用户名密码认证的 SOCKS5 代理。提供中文菜单、开机自启、状态、重启、日志与备份卸载。支持 **Debian 12+ / Ubuntu 22.04+（systemd）** 和 **Alpine 3.20+（OpenRC）**，支持 x86_64、ARM64、ARMv7、32 位 x86。
+在 VPS 上部署带用户名密码认证的 SOCKS5 代理。输入 `socks5` 打开中文管理菜单，按端口添加多条代理、查看状态和链接、重启、查看日志、备份后删除。支持 **Debian 12+ / Ubuntu 22.04+（systemd）** 和 **Alpine 3.20+（OpenRC）**，支持 x86_64、ARM64、ARMv7、32 位 x86。
 
 协议核心使用 [gost v3.3.3](https://github.com/go-gost/gost/releases/tag/v3.3.3)，安装器独立实现。选型对比与来源见 [方案调研](docs/research.md)。
 
@@ -23,9 +23,12 @@ curl --proto '=https' -fsSL https://raw.githubusercontent.com/bobvhfhh/socks5-in
 sh /root/socks5-install.sh
 ```
 
-选 `1` 安装，默认监听 `0.0.0.0:1080`。用户名和密码都可以直接按回车：
+进入菜单时会将完整管理脚本安装到 `/usr/local/bin/socks5`。退出 SSH 再登录后，直接输入 `socks5` 即可管理。
+
+选 `1) 添加 SOCKS5`，默认监听 `0.0.0.0:1080`。添加下一条时使用不同的监听端口。端口、用户名和密码都可以直接按回车使用默认值：
 
 ```text
+监听端口（默认 1080，已有代理请使用其他端口）:
 用户名（默认 admin，回车使用）:
 密码（回车随机生成，或输入 12–128 位密码，不回显）:
 ```
@@ -39,8 +42,8 @@ sh /root/socks5-install.sh
 需要指定端口或 IPv6 时：
 
 ```sh
-sh /root/socks5-install.sh install --port 20080 --user proxy
-sh /root/socks5-install.sh install --bind :: --port 20080 --user proxy
+socks5 add --port 20080 --user proxy
+socks5 add --bind :: --port 20081 --user proxy
 ```
 
 自定义密码通过终端隐藏输入，长度 12–128 位，支持 ASCII 可见字符，空格、双引号和反斜杠除外。用户名允许 1–32 位字母、数字、点、下划线、短横线。监听端口范围为 1024–65535。
@@ -48,10 +51,12 @@ sh /root/socks5-install.sh install --bind :: --port 20080 --user proxy
 自动化部署使用已有的、仅管理员可读的单行密码文件：
 
 ```sh
-sh /root/socks5-install.sh install --port 20080 --user proxy --password-file /root/proxy-password.txt
+socks5 add --port 20080 --user proxy --password-file /root/proxy-password.txt
 ```
 
-下载归档使用仓库内固定的 SHA-256 核验。服务运行在专用 `socks5-gost` 系统账户下，密码保存在 `/etc/socks5-gost/config.json`（root 所有、服务组可读，0640），进程参数只包含配置文件路径。
+下载归档使用仓库内固定的 SHA-256 核验。服务运行在专用 `socks5-gost` 系统账户下。第一条及旧版默认代理保留 `/etc/socks5-gost/config.json`；后续代理使用 `/etc/socks5-gost-监听端口/config.json`，均为 root 所有、服务组可读（0640），进程参数只包含配置文件路径。
+
+每条代理使用独立服务和程序入口。同版本的程序文件通过硬链接复用，新增代理无需重复下载；删除一条代理时，其他代理的程序入口和服务继续保留。
 
 ## 客户端与端口
 
@@ -67,9 +72,11 @@ sh /root/socks5-install.sh install --port 20080 --user proxy --password-file /ro
 已安装的机器可从菜单选择 `6) 连接链接`，或运行：
 
 ```sh
-sh /root/socks5-install.sh link
+socks5 link
+# 有多条代理时按监听端口选择
+socks5 link --port 20080
 # NAT 小鸡：填写服务商提供的公网地址和映射端口
-sh /root/socks5-install.sh link --host 你的公网IP或域名 --public-port 你的公网端口
+socks5 link --port 20080 --host 你的公网IP或域名 --public-port 你的公网端口
 ```
 
 `link` 读取现有账号密码，指定公网地址和端口只影响本次显示的链接。旧版安装的机器更新脚本后也可以直接使用此命令。
@@ -92,17 +99,42 @@ curl --socks5-hostname '公网地址:公网端口' --proxy-user proxy https://ap
 
 ## 管理
 
+打开菜单：
+
 ```sh
-sh /root/socks5-install.sh status
-sh /root/socks5-install.sh link
-sh /root/socks5-install.sh restart
-sh /root/socks5-install.sh logs
-sh /root/socks5-install.sh uninstall
+socks5
 ```
 
-直接运行脚本也可以从菜单操作。重复安装会被拒绝，避免覆盖现有凭据。改端口、密码或升级前，可备份卸载后重新安装。安装中程序复制或服务启动失败时，同样可用 `uninstall` 备份清理已有产物后重试。
+```text
+1) 添加 SOCKS5  2) 查看代理/状态  3) 重启代理
+4) 查看日志     5) 删除 SOCKS5    6) 连接链接  0) 退出
+```
 
-卸载会先在 `/var/backups/socks5-gost.随机后缀/restore.tar.gz` 保存程序、配置和服务文件，并逐文件校验 SHA-256，再停止服务并删除这些固定路径。归档包含密码，目录权限 0700；服务账户及日志保留。恢复时以 root 解压并重新启用对应服务：
+操作结束后返回菜单；存在多条代理时，重启、日志、删除和链接操作会提示选择监听端口。也可使用命令：
+
+```sh
+socks5 status
+socks5 add --port 20080
+socks5 link --port 20080
+socks5 restart --port 20080
+socks5 logs --port 20080
+socks5 remove --port 20080
+```
+
+`status` 列出全部代理；只有一条代理时可以省略 `--port`。删除需要输入 `yes` 确认，自动化调用可加 `--yes`。删除全部代理后，`socks5` 管理命令仍保留，可继续添加。
+
+**旧版已安装用户**更新脚本并注册管理命令即可，已有端口和账号密码保持不变：
+
+```sh
+curl --proto '=https' -fsSL https://raw.githubusercontent.com/bobvhfhh/socks5-installer/main/install.sh -o /root/socks5-install.sh && sh /root/socks5-install.sh setup
+socks5
+```
+
+`setup` 安装或更新管理命令；更新前将旧命令备份到 `/var/backups/socks5-command.随机后缀/manager.sh` 并校验。再次进入下载脚本的菜单也会自动更新管理命令。
+
+原来的 `sh /root/socks5-install.sh install` 与 `uninstall` 用法仍可使用。重复端口和重复安装会被拒绝。改端口或密码时，可以删除选定代理后重新添加。安装中程序复制或服务启动失败时，同样可按端口备份删除已有产物后重试。
+
+删除会先在 `/var/backups/socks5-gost.随机后缀/restore.tar.gz` 保存选定代理的程序、配置和服务文件，并逐文件校验 SHA-256，再停止该服务并删除对应路径。归档包含密码，目录权限 0700；服务账户及日志保留。恢复时以 root 解压并重新启用对应服务，默认代理的示例如下：
 
 ```sh
 tar -xzf /var/backups/socks5-gost.实际后缀/restore.tar.gz -C /
@@ -114,7 +146,9 @@ rc-update add socks5-gost default
 rc-service socks5-gost start
 ```
 
-systemd 日志使用系统 journal；OpenRC 日志在 `/var/log/socks5-gost.log` 和 `/var/log/socks5-gost.err`，长期运行时可交给现有 logrotate 管理。安装工作目录保留在提示的 `/tmp/socks5-gost-download.*` 路径用于诊断，目录仅 root 可读，其中可能包含凭据配置；配置发布前中断还可能留下 `/etc/.socks5-gost-stage.*` 目录。
+后续添加的代理使用 `socks5-gost-监听端口` 服务名，恢复时将上述服务名替换为该名称。
+
+systemd 日志使用系统 journal；OpenRC 日志在 `/var/log/服务名.log` 和 `/var/log/服务名.err`，长期运行时可交给现有 logrotate 管理。安装工作目录保留在提示的 `/tmp/socks5-gost-download.*` 路径用于诊断，目录仅 root 可读，其中可能包含凭据配置；配置发布前中断还可能留下 `/etc/.socks5-gost-stage.*` 目录。
 
 连接超时时，先查看 `status` 和 `logs`，再检查监听端口、安全组、防火墙和 NAT 映射。账户认证失败时检查客户端用户名密码。下载校验失败时安装器停止，不会执行该归档中的程序。
 
@@ -126,7 +160,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/smoke.py --binary /path/to/gost
 ```
 
-GitHub Actions 对 Ubuntu/systemd 与 Alpine/OpenRC 执行安装、真实 SOCKS5 认证及转发、重启、备份恢复及半安装卸载测试。另执行 ShellCheck 与输入校验测试。[已执行的环境与结果](docs/verification.md)。
+GitHub Actions 对 Ubuntu/systemd 与 Alpine/OpenRC 执行安装、真实 SOCKS5 认证及转发、重启、备份恢复及半安装卸载测试，并通过新的登录 shell 验证持久命令、旧安装接管、多代理添加和删除、保留代理的转发。另执行 ShellCheck 与输入校验测试。[已执行的环境与结果](docs/verification.md)。
 
 ## 来源与许可
 

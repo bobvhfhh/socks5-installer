@@ -54,5 +54,8 @@ sh install.sh uninstall --yes
 [ ! -e /etc/socks5-gost ]
 python3 tests/interactive_install.py
 python3 tests/smoke.py
+python3 tests/manage_lifecycle.py
 sh install.sh uninstall --yes
+[ ! -e /etc/socks5-gost-21081 ]
+sh -lc 'socks5 help' >/dev/null
 echo 'PASS install, auth, duplicate protection, permissions, restart, backup, restore and partial uninstall'

@@ -14,18 +14,20 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_terminal(args, prompts=(), redirect_output=None):
+def run_terminal(args, prompts=(), redirect_output=None, prefix=None, workdir=None):
     pid, terminal = pty.fork()
     if pid == 0:
-        os.chdir(ROOT)
+        os.chdir(workdir or ROOT)
         if redirect_output is not None:
             with redirect_output.open("wb") as stream:
                 os.dup2(stream.fileno(), 1)
                 os.dup2(stream.fileno(), 2)
-        os.execlp("sh", "sh", "install.sh", *args)
+        command = list(prefix or ["sh", str(ROOT / "install.sh")]) + list(args)
+        os.execvp(command[0], command)
 
     output = bytearray()
     answered = 0
+    consumed = 0
     deadline = time.monotonic() + 300
     completed = False
     try:
@@ -41,9 +43,14 @@ def run_terminal(args, prompts=(), redirect_output=None):
                 if not chunk:
                     break
                 output.extend(chunk)
-                if answered < len(prompts) and prompts[answered].encode() in output:
-                    os.write(terminal, b"\n")
-                    answered += 1
+                if answered < len(prompts):
+                    prompt = prompts[answered]
+                    needle, answer = prompt if isinstance(prompt, tuple) else (prompt, "\n")
+                    position = output.find(needle.encode(), consumed)
+                    if position >= 0:
+                        consumed = position + len(needle.encode())
+                        os.write(terminal, answer.encode())
+                        answered += 1
         else:
             raise AssertionError("interactive command timed out")
         _, status = os.waitpid(pid, 0)
