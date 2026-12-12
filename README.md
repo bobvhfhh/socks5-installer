@@ -98,7 +98,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/smoke.py --binary /path/to/gost
 ```
 
-GitHub Actions 对 Ubuntu/systemd 与 Alpine/OpenRC 执行安装、真实 SOCKS5 认证及转发、重启、备份卸载测试。另执行 ShellCheck 与输入校验测试。
+GitHub Actions 对 Ubuntu/systemd 与 Alpine/OpenRC 执行安装、真实 SOCKS5 认证及转发、重启、备份恢复及半安装卸载测试。另执行 ShellCheck 与输入校验测试。[已执行的环境与结果](docs/verification.md)。
 
 ## 来源与许可
 
