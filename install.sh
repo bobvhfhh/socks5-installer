@@ -36,7 +36,7 @@ set_instance() {
 
 registered_instances() (
     for directory in "$CONFIG_BASE" "$CONFIG_BASE"-[0-9]*; do
-        [ -d "$directory" ] && [ ! -L "$directory" ] && [ -f "$directory/install.meta" ] || continue
+        if [ ! -d "$directory" ] || [ -L "$directory" ] || [ ! -f "$directory/install.meta" ]; then continue; fi
         grep -qx 'format=1' "$directory/install.meta" || continue
         recorded_port=$(awk -F = '$1=="port" {print $2}' "$directory/install.meta")
         validate_port "$recorded_port" || continue
@@ -591,7 +591,7 @@ install_proxy() {
     validate_password "$PASSWORD" || die '密码需 12–128 位 ASCII 可见字符，不含空格、双引号或反斜杠。'
     say '[1/4] 账号设置已确认，正在检查安装环境…'
     require_platform
-    install_manager
+    install_manager "$0"
     assert_unused_port "$PORT"
     if [ "${INSTALL_MODE:-install}" = add ]; then
         if [ -n "$(registered_instances)" ]; then set_instance "$PORT"; else set_instance default; fi
@@ -767,7 +767,7 @@ menu_action() {
 
 manage_menu() {
     [ -t 0 ] || die '请在终端交互运行，或指定 add/status 等子命令。'
-    install_manager
+    install_manager "$0"
     while :; do
         say ''
         say 'SOCKS5 管理菜单'
@@ -802,7 +802,7 @@ main() {
         setup|version|help|--help|menu)
             [ "$#" -eq 0 ] || die '此命令不接受额外参数。'
             case "$command" in
-                setup) install_manager ;;
+                setup) install_manager "$0" ;;
                 version) say "socks5-installer / gost $GOST_VERSION" ;;
                 help|--help) usage ;;
                 menu) manage_menu ;;
