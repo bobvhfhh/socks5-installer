@@ -1,0 +1,471 @@
+#!/bin/sh
+# Independent service installer. Protocol implementation: go-gost/gost.
+set -eu
+LC_ALL=C
+export LC_ALL
+
+VERSION=3.3.3
+SERVICE=socks5-gost
+BIN=/usr/local/bin/socks5-gost
+CONFIG_DIR=/etc/socks5-gost
+CONFIG=/etc/socks5-gost/config.json
+STATE=/etc/socks5-gost/install.meta
+UNIT=/etc/systemd/system/socks5-gost.service
+INIT=/etc/init.d/socks5-gost
+WORK_DIR=
+TTY_STATE=
+
+die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+validate_port() {
+    case "${1:-}" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+
+validate_user() {
+    case "${1:-}" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+    [ "${#1}" -le 32 ]
+}
+
+validate_password() {
+    # Printable ASCII except whitespace, quote and backslash; safe for JSON.
+    [ "${#1}" -ge 12 ] && [ "${#1}" -le 128 ] || return 1
+    case "$1" in *[!\!-\~]*|*\"*|*\\*) return 1 ;; esac
+}
+
+validate_bind() {
+    case "${1:-}" in ''|*[!0-9a-fA-F:.]*) return 1 ;; esac
+    printf '%s\n' "${1:-}" | awk '
+    function groups(s, a, n,i) {
+        if (s == "") return 0
+        n=split(s,a,":")
+        for(i=1;i<=n;i++) if(a[i] !~ /^[0-9a-fA-F]+$/ || length(a[i])>4) return -100
+        return n
+    }
+    /:/ {
+        s=$0; p=index(s,"::")
+        if(p) {
+            l=substr(s,1,p-1); r=substr(s,p+2)
+            if(index(r,"::")) exit 1
+            x=groups(l); y=groups(r)
+            exit !(x>=0 && y>=0 && x+y<8)
+        }
+        exit !(groups(s)==8)
+    }
+    {
+        n=split($0,a,"."); if(n!=4) exit 1
+        for(i=1;i<=4;i++) {
+            if(a[i] !~ /^[0-9]+$/ || length(a[i])>3 || a[i]+0>255) exit 1
+            if(length(a[i])>1 && substr(a[i],1,1)=="0") exit 1
+        }
+        exit 0
+    }'
+}
+
+map_arch() {
+    case "$1" in
+        x86_64|amd64) say amd64 ;;
+        aarch64|arm64) say arm64 ;;
+        armv7l|armv7) say armv7 ;;
+        i386|i686|386) say 386 ;;
+        *) return 1 ;;
+    esac
+}
+
+asset_hash() {
+    case "$1" in
+        amd64) say f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666 ;;
+        arm64) say 4c704c92df6eeea8a3b08d0de4fd3c44343095a20136b3b6cf334f98d2f174ab ;;
+        armv7) say 721343061accae0003c380eec61188dda75f5d324ce9ffdd733c4251cb9d2210 ;;
+        386) say e7f6c18813cf6a1be78e563affa5e481622f1bd8d5916f3c15c54fed6b857813 ;;
+        *) return 1 ;;
+    esac
+}
+
+render_config() {
+    validate_bind "$1" && validate_port "$2" && validate_user "$3" && validate_password "$4" || return 1
+    case "$1" in *:*) endpoint="[$1]:$2" ;; *) endpoint="$1:$2" ;; esac
+    cat <<EOF
+{
+  "services": [{
+    "name": "socks5",
+    "addr": "$endpoint",
+    "handler": {
+      "type": "socks5",
+      "auth": {"username": "$3", "password": "$4"},
+      "metadata": {"udp": false, "bind": false}
+    },
+    "listener": {"type": "tcp"}
+  }]
+}
+EOF
+}
+
+verify_archive() {
+    [ -f "$1" ] || return 1
+    actual_hash=$(sha256sum "$1" | awk '{print $1}') || return 1
+    [ "$actual_hash" = "$2" ]
+}
+
+cleanup() {
+    if [ -n "$TTY_STATE" ]; then stty "$TTY_STATE" </dev/tty || true; fi
+    # Staging files may include credentials; the directory is root-only.
+    if [ -n "$WORK_DIR" ]; then say "安装工作目录（仅 root 可读，可能包含配置）：$WORK_DIR" >&2; fi
+}
+
+require_root() { [ "$(id -u)" -eq 0 ] || die '请使用 root 或 sudo sh 运行。'; }
+
+require_platform() {
+    require_root
+    [ "$(uname -s)" = Linux ] || die '仅支持 Linux。'
+    [ -r /etc/os-release ] || die '找不到 /etc/os-release。'
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    case "$ID" in
+        alpine)
+            if ! command -v rc-service >/dev/null || ! command -v rc-update >/dev/null; then
+                die '需要 OpenRC。'
+            fi
+            MANAGER=openrc
+            ;;
+        debian|ubuntu)
+            command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die '需要正在运行的 systemd。'
+            MANAGER=systemd
+            ;;
+        *) die '支持 Debian/Ubuntu（systemd）和 Alpine（OpenRC）。' ;;
+    esac
+}
+
+install_dependencies() {
+    if [ "$MANAGER" = openrc ]; then
+        apk add --no-cache curl ca-certificates tar iproute2 >/dev/null
+    else
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates tar iproute2 >/dev/null
+    fi
+    for tool in curl tar sha256sum ss install; do
+        command -v "$tool" >/dev/null || die "缺少依赖：$tool"
+    done
+}
+
+assert_clean_install() {
+    for target in "$BIN" "$CONFIG_DIR" "$UNIT" "$INIT"; do
+        [ ! -e "$target" ] && [ ! -L "$target" ] || die "目标已经存在：$target；请先查看状态或备份卸载。"
+    done
+    if id "$SERVICE" >/dev/null 2>&1; then
+        home_dir=$(getent passwd "$SERVICE" | cut -d: -f6)
+        [ "$home_dir" = /nonexistent ] || die '同名系统账户已存在，拒绝复用。'
+    fi
+}
+
+download_binary() {
+    WORK_DIR=$(mktemp -d /tmp/socks5-gost-download.XXXXXXXX)
+    chmod 0700 "$WORK_DIR"
+    filename="gost_${VERSION}_linux_${ARCH}.tar.gz"
+    say "下载并校验 gost v$VERSION ($ARCH)…"
+    curl --proto '=https' --proto-redir '=https' -fL --retry 3 --connect-timeout 15 --max-time 300 \
+        "https://github.com/go-gost/gost/releases/download/v${VERSION}/${filename}" -o "$WORK_DIR/archive.tar.gz"
+    verify_archive "$WORK_DIR/archive.tar.gz" "$(asset_hash "$ARCH")" || die 'SHA-256 校验失败，未安装程序。'
+    tar -xzf "$WORK_DIR/archive.tar.gz" -C "$WORK_DIR" gost
+    [ -f "$WORK_DIR/gost" ] && [ ! -L "$WORK_DIR/gost" ] || die '归档中没有普通 gost 文件。'
+    chmod 0755 "$WORK_DIR/gost"
+    "$WORK_DIR/gost" -V
+}
+
+create_account() {
+    if ! id "$SERVICE" >/dev/null 2>&1; then
+        if [ "$MANAGER" = openrc ]; then
+            addgroup -S "$SERVICE"
+            adduser -S -D -H -h /nonexistent -s /sbin/nologin -G "$SERVICE" "$SERVICE"
+        else
+            useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE"
+        fi
+    fi
+    id "$SERVICE" >/dev/null || die '无法创建服务账户。'
+}
+
+write_systemd() {
+    cat <<EOF
+[Unit]
+Description=Authenticated SOCKS5 proxy (gost)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$SERVICE
+Group=$SERVICE
+ExecStart=$BIN -C $CONFIG
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+UMask=0077
+LimitNOFILE=16384
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+write_openrc() {
+    cat <<EOF
+#!/sbin/openrc-run
+name="$SERVICE"
+description="Authenticated SOCKS5 proxy (gost)"
+command="$BIN"
+command_args="-C $CONFIG"
+command_user="$SERVICE:$SERVICE"
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=0
+output_log="/var/log/socks5-gost.log"
+error_log="/var/log/socks5-gost.err"
+depend() {
+    need net
+    after firewall
+}
+start_pre() {
+    checkpath -f -m 0640 -o $SERVICE:$SERVICE /var/log/socks5-gost.log
+    checkpath -f -m 0640 -o $SERVICE:$SERVICE /var/log/socks5-gost.err
+}
+EOF
+}
+
+service_running() {
+    if [ "$MANAGER" = systemd ]; then systemctl is-active --quiet "$SERVICE";
+    else rc-service "$SERVICE" status >/dev/null 2>&1; fi
+}
+
+start_service() {
+    if [ "$MANAGER" = systemd ]; then
+        write_systemd > "$UNIT"
+        chmod 0644 "$UNIT"
+        systemctl daemon-reload
+        systemctl enable --now "$SERVICE"
+    else
+        write_openrc > "$INIT"
+        chmod 0755 "$INIT"
+        rc-update add "$SERVICE" default
+        rc-service "$SERVICE" start
+    fi
+    attempts=0
+    while [ "$attempts" -lt 10 ]; do
+        if service_running && ss -H -lnt "sport = :$PORT" | grep -q .; then return 0; fi
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+    die '服务未通过启动检查；运行 logs 查看原因，修复后 restart。'
+}
+
+read_password() {
+    [ -r /dev/tty ] || die '没有交互终端；请传 --password-file。'
+    printf '密码（12–128 位，不回显）: ' >/dev/tty
+    TTY_STATE=$(stty -g </dev/tty)
+    stty -echo </dev/tty
+    IFS= read -r PASSWORD </dev/tty || die '读取密码失败。'
+    stty "$TTY_STATE" </dev/tty
+    TTY_STATE=
+    printf '\n' >/dev/tty
+}
+
+publish_install() {
+    # Publish the recovery record and configuration together using one rename.
+    # Failures before this point leave the installation paths untouched.
+    stage_dir="$WORK_DIR/config-stage"
+    mkdir -m 0700 "$stage_dir"
+    printf 'format=1\nmanager=%s\nbind=%s\nport=%s\nuser=%s\nversion=%s\n' \
+        "$MANAGER" "$BIND" "$PORT" "$USERNAME" "$VERSION" > "$stage_dir/install.meta"
+    render_config "$BIND" "$PORT" "$USERNAME" "$PASSWORD" > "$stage_dir/config.json"
+    chown root:"$SERVICE" "$stage_dir" "$stage_dir/config.json"
+    chmod 0750 "$stage_dir"
+    chmod 0640 "$stage_dir/config.json"
+    chmod 0600 "$stage_dir/install.meta"
+    # /tmp may be on a different filesystem. Stage on the destination volume
+    # before the final atomic rename, so even a power loss preserves a marker.
+    publish_dir=$(mktemp -d "$(dirname "$CONFIG_DIR")/.socks5-gost-stage.XXXXXXXX")
+    cp -p "$stage_dir/install.meta" "$publish_dir/install.meta"
+    cp -p "$stage_dir/config.json" "$publish_dir/config.json"
+    chown root:"$SERVICE" "$publish_dir"
+    chmod 0750 "$publish_dir"
+    mv -T "$publish_dir" "$CONFIG_DIR"
+    unset PASSWORD
+    install -m 0755 -o root -g root "$WORK_DIR/gost" "$BIN"
+}
+
+ensure_backup_parent() {
+    backup_parent=$1
+    [ ! -L "$backup_parent" ] || die '备份父目录不能是符号链接。'
+    if [ ! -e "$backup_parent" ]; then mkdir -m 0755 "$backup_parent"; fi
+    [ -d "$backup_parent" ] || die '备份父路径不是目录。'
+    [ "$(stat -c %u "$backup_parent")" = "$(id -u)" ] || die '备份父目录的所有者不正确。'
+    parent_mode=$(stat -c %a "$backup_parent")
+    case "$parent_mode" in *[2367][0-7]|*[0-7][2367]) die '备份父目录不能允许组或其他用户写入。' ;; esac
+}
+
+install_proxy() {
+    BIND=0.0.0.0; PORT=1080; USERNAME=; PASSWORD=; PASSWORD_FILE=
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || die "参数缺少值：$1"
+        case "$1" in
+            --bind) BIND=$2 ;;
+            --port) PORT=$2 ;;
+            --user) USERNAME=$2 ;;
+            --password-file) PASSWORD_FILE=$2 ;;
+            *) die "未知参数：$1；参见 help。" ;;
+        esac
+        shift 2
+    done
+    validate_port "$PORT" || die '端口范围为 1024–65535，不能有前导零。'
+    validate_bind "$BIND" || die '监听地址必须为数字 IPv4 或 IPv6 地址（不加方括号）。'
+    if [ -z "$USERNAME" ] && [ -t 0 ]; then
+        printf '用户名: '; IFS= read -r USERNAME
+    fi
+    validate_user "$USERNAME" || die '用户名需为 1–32 位字母、数字、点、下划线或短横线。'
+    if [ -n "$PASSWORD_FILE" ]; then
+        [ -f "$PASSWORD_FILE" ] && [ -r "$PASSWORD_FILE" ] || die '密码文件不可读。'
+        [ "$(wc -c < "$PASSWORD_FILE")" -le 129 ] || die '密码文件过长。'
+        PASSWORD=$(cat "$PASSWORD_FILE")
+    else read_password; fi
+    validate_password "$PASSWORD" || die '密码需 12–128 位 ASCII 可见字符，不含空格、双引号或反斜杠。'
+    require_platform
+    ARCH=$(map_arch "$(uname -m)") || die '支持 x86_64、aarch64、armv7l、i386/i686。'
+    assert_clean_install
+    install_dependencies
+    [ -z "$(ss -H -lntu "sport = :$PORT")" ] || die "端口 $PORT 已被占用。"
+    download_binary
+    create_account
+    umask 077
+    publish_install
+    start_service
+    say "SOCKS5 已启动并启用开机自启：$BIND:$PORT；用户名：$USERNAME"
+    say "请在安全组/防火墙允许 TCP $PORT；NAT 小鸡还需将公网 TCP 端口映射到此端口。"
+}
+
+require_install() {
+    require_platform
+    [ -f "$STATE" ] && [ ! -L "$CONFIG_DIR" ] || die '未检测到本安装器的安装记录。'
+    grep -qx 'format=1' "$STATE" || die '安装记录格式不匹配。'
+    grep -qx "manager=$MANAGER" "$STATE" || die '安装记录与当前服务管理器不匹配。'
+}
+
+status_proxy() {
+    require_install
+    cat "$STATE"
+    if service_running; then say '状态：运行中'; else say '状态：已停止'; return 1; fi
+}
+
+restart_proxy() {
+    require_install
+    if [ "$MANAGER" = systemd ]; then systemctl restart "$SERVICE";
+    else rc-service "$SERVICE" restart; fi
+    sleep 1
+    service_running || die '重启失败，请查看 logs。'
+    say '服务已重启。'
+}
+
+logs_proxy() {
+    require_install
+    if [ "$MANAGER" = systemd ]; then journalctl -u "$SERVICE" -n 50 --no-pager;
+    else tail -n 50 /var/log/socks5-gost.log /var/log/socks5-gost.err; fi
+}
+
+uninstall_proxy() {
+    case "${1:-}" in
+        --yes) [ "$#" -eq 1 ] || die '用法：uninstall [--yes]' ;;
+        '')
+            [ -t 0 ] || die '非交互卸载请使用 uninstall --yes。'
+            printf '备份后卸载 SOCKS5？输入 yes: '
+            IFS= read -r confirmation
+            [ "$confirmation" = yes ] || return 0
+            ;;
+        *) die '用法：uninstall [--yes]' ;;
+    esac
+    require_install
+    umask 077
+    ensure_backup_parent /var/backups
+    backup_dir=$(mktemp -d /var/backups/socks5-gost.XXXXXXXX)
+    chmod 0700 "$backup_dir"
+    if [ "$MANAGER" = systemd ]; then service_file=$UNIT; else service_file=$INIT; fi
+    # Only these fixed, installer-owned paths are archived and removed.
+    for target in "$CONFIG_DIR" "$CONFIG" "$STATE" "$BIN" "$service_file"; do
+        [ ! -L "$target" ] || die "拒绝处理符号链接：$target"
+    done
+    [ -z "$(find "$CONFIG_DIR" -mindepth 1 ! -path "$CONFIG" ! -path "$STATE" -print)" ] || die '配置目录含额外文件，请先检查。'
+    set -- "${CONFIG_DIR#/}"
+    for target in "$BIN" "$service_file"; do
+        if [ -e "$target" ]; then
+            [ -f "$target" ] || die "目标不是普通文件：$target"
+            set -- "$@" "${target#/}"
+        fi
+    done
+    tar -czf "$backup_dir/restore.tar.gz" -C / "$@"
+    tar -tzf "$backup_dir/restore.tar.gz" >/dev/null
+    # Byte-compare every archived file with the original before removing it.
+    for target in "$CONFIG" "$STATE" "$BIN" "$service_file"; do
+        [ -e "$target" ] || continue
+        [ -f "$target" ] || die "目标不是普通文件：$target"
+        original_hash=$(sha256sum "$target" | awk '{print $1}')
+        archived_hash=$(tar -xOzf "$backup_dir/restore.tar.gz" "${target#/}" | sha256sum | awk '{print $1}')
+        [ "$original_hash" = "$archived_hash" ] || die '备份校验失败，已停止卸载。'
+    done
+    if [ -e "$service_file" ]; then
+        if [ "$MANAGER" = systemd ]; then systemctl disable --now "$SERVICE";
+        else
+            if service_running; then rc-service "$SERVICE" stop; fi
+            if rc-update show default | grep -q "$SERVICE"; then rc-update del "$SERVICE" default; fi
+        fi
+    fi
+    rm -f "$CONFIG" "$STATE" "$BIN" "$service_file"
+    rmdir "$CONFIG_DIR"
+    if [ "$MANAGER" = systemd ]; then systemctl daemon-reload; fi
+    say "SOCKS5 已卸载。已校验的恢复备份：$backup_dir/restore.tar.gz（包含密码，权限仅 root）。"
+    say '服务账户和诊断日志保留；重新安装可复用服务账户。'
+}
+
+usage() {
+    cat <<'EOF'
+SOCKS5 安装器（gost v3）
+  sh install.sh install [--bind 0.0.0.0] [--port 1080] [--user 用户名] [--password-file 文件]
+  sh install.sh status | restart | logs | version | help
+  sh install.sh uninstall [--yes]
+直接运行进入菜单。Debian/Ubuntu 使用 systemd；Alpine 使用 OpenRC。
+EOF
+}
+
+main() {
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    command=${1:-menu}
+    [ "$#" -eq 0 ] || shift
+    case "$command" in
+        install) install_proxy "$@" ;;
+        uninstall) uninstall_proxy "$@" ;;
+        status|restart|logs|version|help|--help|menu)
+            [ "$#" -eq 0 ] || die '此命令不接受额外参数。'
+            case "$command" in
+                status) status_proxy ;; restart) restart_proxy ;; logs) logs_proxy ;;
+                version) say "socks5-installer / gost $VERSION" ;;
+                help|--help) usage ;;
+                menu)
+                    [ -t 0 ] || die '请在终端交互运行，或指定 install/status 等子命令。'
+                    say '1) 安装  2) 状态  3) 重启  4) 日志  5) 卸载  0) 退出'
+                    printf '请选择: '; IFS= read -r choice
+                    case "$choice" in
+                        1) install_proxy ;; 2) status_proxy ;; 3) restart_proxy ;;
+                        4) logs_proxy ;; 5) uninstall_proxy ;; 0) return 0 ;;
+                        *) die '无效选择。' ;;
+                    esac
+                    ;;
+            esac
+            ;;
+        *) usage >&2; return 1 ;;
+    esac
+}
+
+if [ "${SOCKS5_SOURCE_ONLY:-0}" != 1 ]; then main "$@"; fi

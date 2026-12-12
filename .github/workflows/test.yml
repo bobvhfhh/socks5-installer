@@ -1,0 +1,42 @@
+name: Test installer
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax, lint and validation tests
+        run: |
+          sh -n install.sh
+          shellcheck -s sh install.sh tests/lifecycle.sh
+          python3 -m unittest discover -s tests -v
+  systemd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Real systemd lifecycle and SOCKS5 forwarding
+        run: sudo sh tests/lifecycle.sh
+      - name: Failure diagnostics
+        if: failure()
+        run: sudo journalctl -u socks5-gost -n 60 --no-pager
+  openrc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Real Alpine OpenRC lifecycle and SOCKS5 forwarding
+        run: |
+          docker run --name socks5-alpine -v "$PWD:/source:ro" alpine:3.22 sh -ec '
+            apk add --no-cache openrc python3
+            cp -a /source /work
+            mkdir -p /run/openrc
+            touch /run/openrc/softlevel
+            printf "rc_sys=\"docker\"\nrc_provide=\"loopback net\"\n" >> /etc/rc.conf
+            cd /work
+            python3 -m unittest discover -s tests -v
+            sh tests/lifecycle.sh
+          '
