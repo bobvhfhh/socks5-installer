@@ -32,6 +32,8 @@ sh /root/socks5-install.sh
 
 用户名留空使用 `admin`，密码留空则从系统随机源生成 32 位随机密码，安装成功后显示在当前终端，请保存用于客户端连接。也可以自行输入用户名和密码。
 
+安装成功后还会显示可复制的连接链接，格式为 `socks5://用户名:密码@地址:端口`。密码中的特殊字符会自动进行 URL 编码，IPv6 地址会加方括号。
+
 提交密码后会立即确认，并依次显示环境检查、依赖安装、程序下载、服务启动四个阶段。软件源下载和包管理器输出会直接显示；APT 单次 HTTP/HTTPS 连接超时为 30 秒，失败最多重试 2 次，安装时最多等待包管理器锁 60 秒。
 
 需要指定端口或 IPv6 时：
@@ -62,6 +64,20 @@ sh /root/socks5-install.sh install --port 20080 --user proxy --password-file /ro
 
 在服务商安全组和已有防火墙中允许所选 TCP 端口。NAT 小鸡需在服务商面板设置：**公网 TCP 端口 → 小鸡内网 IP:监听端口**，客户端填写公网地址和公网端口。
 
+已安装的机器可从菜单选择 `6) 连接链接`，或运行：
+
+```sh
+sh /root/socks5-install.sh link
+# NAT 小鸡：填写服务商提供的公网地址和映射端口
+sh /root/socks5-install.sh link --host 你的公网IP或域名 --public-port 你的公网端口
+```
+
+`link` 读取现有账号密码，指定公网地址和端口只影响本次显示的链接。旧版安装的机器更新脚本后也可以直接使用此命令。
+
+监听 `0.0.0.0` 或 `::` 时，通过 HTTPS 向 ipify 查询对应地址族的出口 IP，最多等待 5 秒；指定监听 IP 时直接使用该地址。查询失败时显示以 `your-server.example` 为地址的模板，需替换成实际公网地址。NAT 的入站公网地址和映射端口以服务商面板为准。
+
+完整链接包含密码，只显示在当前交互终端，重定向的输出和无终端的自动化安装不会输出链接。支持该 URI 格式的客户端可直接导入，也可按上表手动填写。
+
 默认 `0.0.0.0` 接受 IPv4 入站；IPv6 入站使用 `--bind ::` 或指定 IPv6 地址。`::` 是否同时接受 IPv4 由系统的双栈设置决定。代理的出口地址由 VPS 路由决定；IPv6 单栈机器访问 IPv4 目标需要服务商提供相应出口能力。
 
 本项目启用 SOCKS5 TCP CONNECT（适用于网页、下载、程序代理），关闭 UDP ASSOCIATE 与 BIND。普通 SOCKS5 的认证和应用流量没有传输加密；需要加密时应通过 SSH 或 VPN 连接。不要将 SOCKS5 密码用于 SSH 或其他账户。
@@ -78,6 +94,7 @@ curl --socks5-hostname '公网地址:公网端口' --proxy-user proxy https://ap
 
 ```sh
 sh /root/socks5-install.sh status
+sh /root/socks5-install.sh link
 sh /root/socks5-install.sh restart
 sh /root/socks5-install.sh logs
 sh /root/socks5-install.sh uninstall

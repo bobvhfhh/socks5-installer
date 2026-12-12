@@ -19,8 +19,12 @@ die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 
 validate_port() {
+    validate_public_port "$1" && [ "$1" -ge 1024 ]
+}
+
+validate_public_port() {
     case "${1:-}" in ''|0*|*[!0-9]*) return 1 ;; esac
-    [ "${#1}" -le 5 ] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+    [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
 }
 
 validate_user() {
@@ -71,6 +75,103 @@ map_arch() {
         i386|i686|386) say 386 ;;
         *) return 1 ;;
     esac
+}
+
+validate_host() {
+    case "${1:-}" in
+        ''|*[!a-zA-Z0-9.:-]*) return 1 ;;
+        *:*) validate_bind "$1"; return $? ;;
+        *[!0-9.]*) ;;
+        *) validate_bind "$1"; return $? ;;
+    esac
+    [ "${#1}" -le 253 ] || return 1
+    printf '%s\n' "$1" | awk -F . '{
+        for(i=1;i<=NF;i++)
+            if(length($i)<1 || length($i)>63 || $i ~ /^-/ || $i ~ /-$/) exit 1
+    }'
+}
+
+uri_encode() {
+    # Read credentials through stdin, keeping them out of process arguments.
+    printf '%s' "$1" | od -An -v -tu1 | awk '{
+        for(i=1;i<=NF;i++) {
+            c=sprintf("%c",$i)
+            if(c ~ /^[a-zA-Z0-9._~-]$/) printf "%s",c
+            else printf "%%%02X",$i
+        }
+    }'
+}
+
+render_link() (
+    validate_host "$1" && validate_public_port "$2" && validate_user "$3" && validate_password "$4" || return 1
+    case "$1" in *:*) host="[$1]" ;; *) host=$1 ;; esac
+    printf 'socks5://%s:%s@%s:%s\n' "$3" "$(uri_encode "$4")" "$host" "$2"
+)
+
+connection_host() (
+    case "$1" in
+        0.0.0.0) family=-4; lookup=https://api.ipify.org ;;
+        *[!0:]*) printf '%s\n' "$1"; return 0 ;;
+        *) family=-6; lookup=https://api6.ipify.org ;;
+    esac
+    address=$(curl --proto '=https' -fsS "$family" --connect-timeout 3 --max-time 5 \
+        --max-filesize 64 "$lookup" 2>/dev/null) || return 1
+    validate_bind "$address" || return 1
+    case "$address" in
+        0.0.0.0) return 1 ;;
+        *:*) [ "$family" = -6 ] || return 1
+            case "$address" in *[!0:]*) ;; *) return 1 ;; esac ;;
+        *) [ "$family" = -4 ] || return 1 ;;
+    esac
+    printf '%s\n' "$address"
+)
+
+show_connection_link() (
+    # URLs contain the password; display only on the controlling terminal.
+    if ! ( : >/dev/tty ) 2>/dev/null; then
+        say '连接链接含密码；请在交互终端运行 sh /root/socks5-install.sh link 查看。'
+        return 0
+    fi
+    host=${1:-}; public_port=${2:-$PORT}
+    if [ -z "$host" ]; then
+        printf '正在获取连接地址（公网 IP 查询最多等待 5 秒）…\n' >/dev/tty
+        if ! host=$(connection_host "$BIND"); then
+            host=your-server.example
+            printf '未能获取公网 IP；请将下方 your-server.example 替换为服务器公网 IP 或域名。\n' >/dev/tty
+        fi
+    fi
+    printf 'SOCKS5 连接链接：\n' >/dev/tty
+    render_link "$host" "$public_port" "$USERNAME" "$PASSWORD" >/dev/tty
+    printf 'NAT 小鸡请使用服务商提供的公网地址和映射端口，可运行 link --host 公网地址 --public-port 公网端口。\n' >/dev/tty
+)
+
+load_link_config() {
+    BIND=$(awk -F = '$1=="bind" {print $2}' "$STATE")
+    PORT=$(awk -F = '$1=="port" {print $2}' "$STATE")
+    # The installer writes this single-line auth object; quotes and backslashes
+    # are excluded from credentials, so field boundaries are unambiguous.
+    USERNAME=$(awk -F '"' '$2=="auth" && $4=="username" && $8=="password" {print $6}' "$CONFIG")
+    PASSWORD=$(awk -F '"' '$2=="auth" && $4=="username" && $8=="password" {print $10}' "$CONFIG")
+    if ! validate_bind "$BIND" || ! validate_port "$PORT" || ! validate_user "$USERNAME" || ! validate_password "$PASSWORD"; then
+        die '无法读取连接信息，请检查本安装器生成的配置和安装记录。'
+    fi
+}
+
+link_proxy() {
+    public_host=; public_port=
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || die "参数缺少值：$1"
+        case "$1" in
+            --host) public_host=$2; validate_host "$public_host" || die '公网地址需为 IP（不加方括号）或域名。' ;;
+            --public-port) public_port=$2; validate_public_port "$public_port" || die '公网端口需为 1–65535，不能有前导零。' ;;
+            *) die "未知参数：$1；参见 help。" ;;
+        esac
+        shift 2
+    done
+    require_install
+    load_link_config
+    show_connection_link "$public_host" "$public_port"
+    unset PASSWORD
 }
 
 asset_hash() {
@@ -380,6 +481,7 @@ install_proxy() {
     if [ "$GENERATED_PASSWORD" -eq 1 ]; then
         printf '随机密码：%s\n请保存此密码，用于客户端连接。\n' "$PASSWORD" >/dev/tty
     fi
+    show_connection_link
     unset PASSWORD
     say "请在安全组/防火墙允许 TCP $PORT；NAT 小鸡还需将公网 TCP 端口映射到此端口。"
 }
@@ -469,9 +571,11 @@ usage() {
     cat <<'EOF'
 SOCKS5 安装器（gost v3）
   sh install.sh install [--bind 0.0.0.0] [--port 1080] [--user 用户名] [--password-file 文件]
+  sh install.sh link [--host 公网IP或域名] [--public-port 公网端口]
   sh install.sh status | restart | logs | version | help
   sh install.sh uninstall [--yes]
 用户名默认 admin；交互输入密码时回车可随机生成，安装成功后显示。
+安装成功后在终端显示 SOCKS5 链接；已安装的机器运行 link 查看。
 直接运行进入菜单。Debian/Ubuntu 使用 systemd；Alpine 使用 OpenRC。
 EOF
 }
@@ -484,6 +588,7 @@ main() {
     [ "$#" -eq 0 ] || shift
     case "$command" in
         install) install_proxy "$@" ;;
+        link) link_proxy "$@" ;;
         uninstall) uninstall_proxy "$@" ;;
         status|restart|logs|version|help|--help|menu)
             [ "$#" -eq 0 ] || die '此命令不接受额外参数。'
@@ -493,11 +598,11 @@ main() {
                 help|--help) usage ;;
                 menu)
                     [ -t 0 ] || die '请在终端交互运行，或指定 install/status 等子命令。'
-                    say '1) 安装  2) 状态  3) 重启  4) 日志  5) 卸载  0) 退出'
+                    say '1) 安装  2) 状态  3) 重启  4) 日志  5) 卸载  6) 连接链接  0) 退出'
                     printf '请选择: '; IFS= read -r choice
                     case "$choice" in
                         1) install_proxy ;; 2) status_proxy ;; 3) restart_proxy ;;
-                        4) logs_proxy ;; 5) uninstall_proxy ;; 0) return 0 ;;
+                        4) logs_proxy ;; 5) uninstall_proxy ;; 6) link_proxy ;; 0) return 0 ;;
                         *) die '无效选择。' ;;
                     esac
                     ;;
