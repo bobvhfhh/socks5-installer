@@ -127,6 +127,45 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("MUTATED", result.stdout)
 
+    def test_dependency_progress_is_visible_before_package_manager_runs(self):
+        for manager, command in (("systemd", "apt-get"), ("openrc", "apk")):
+            with self.subTest(manager=manager):
+                result = run_shell(
+                    f'MANAGER={manager}; {command}() {{ echo PACKAGE_PROGRESS; return 23; }}; '
+                    'install_dependencies'
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("正在检查并安装依赖", result.stdout)
+                self.assertIn("PACKAGE_PROGRESS", result.stdout)
+                self.assertLess(result.stdout.index("正在检查并安装依赖"),
+                                result.stdout.index("PACKAGE_PROGRESS"))
+                self.assertIn("失败", result.stderr)
+
+    def test_package_index_failure_stops_before_package_install(self):
+        result = run_shell('''
+MANAGER=systemd
+apt-get() {
+    case "$*" in
+        *update*) echo INDEX_FAILED; return 23 ;;
+        *install*) echo INSTALL_MUST_NOT_RUN ;;
+    esac
+}
+install_dependencies
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("INDEX_FAILED", result.stdout)
+        self.assertNotIn("INSTALL_MUST_NOT_RUN", result.stdout)
+
+    def test_password_submission_is_acknowledged_before_platform_check(self):
+        result = run_shell('''
+read_password() { PASSWORD=long-valid-pass; }
+require_platform() { echo PLATFORM_CHECK; exit 23; }
+install_proxy --user admin
+''')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("账号设置已确认", result.stdout)
+        self.assertLess(result.stdout.index("账号设置已确认"), result.stdout.index("PLATFORM_CHECK"))
+
     def test_hash_verification_rejects_wrong_digest(self):
         result = run_shell('verify_archive ./README.md ' + '0' * 64)
         self.assertNotEqual(result.returncode, 0)

@@ -54,6 +54,9 @@ def main():
         success = output.find("SOCKS5 已启动".encode())
         secret = output.find(auth["password"].encode())
         assert 0 <= success < secret, "password must be displayed only after startup succeeds"
+        generated = output.find("随机密码已生成".encode())
+        dependencies = output.find("[2/4]".encode())
+        assert 0 <= generated < dependencies < success, "acknowledge Enter before slow package operations"
         print("PASS real terminal: Enter selects admin and generates a displayed working password")
     finally:
         if not completed:

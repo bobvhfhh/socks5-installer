@@ -145,11 +145,19 @@ require_platform() {
 }
 
 install_dependencies() {
+    say '[2/4] 正在检查并安装依赖，下面显示软件源和包管理器进度…'
     if [ "$MANAGER" = openrc ]; then
-        apk add --no-cache curl ca-certificates tar iproute2 >/dev/null
+        apk add --no-cache curl ca-certificates tar iproute2 || die '安装依赖失败，请查看上方 apk 错误信息。'
     else
-        apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates tar iproute2 >/dev/null
+        say '正在更新软件包索引；软件源连接超时 30 秒，失败最多重试 2 次。'
+        apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+            -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 \
+            -o APT::Update::Error-Mode=any update || die '更新软件包索引失败，请查看上方的软件源、网络或锁错误。'
+        say '正在安装依赖；若其他程序正在管理软件包，最多等待锁 60 秒。'
+        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30 -o Acquire::Retries=2 \
+            -o DPkg::Lock::Timeout=60 install -y curl ca-certificates tar iproute2 \
+            || die '安装依赖失败，请查看上方 apt/dpkg 错误信息。'
     fi
     for tool in curl tar sha256sum ss install; do
         command -v "$tool" >/dev/null || die "缺少依赖：$tool"
@@ -172,7 +180,7 @@ download_binary() {
     WORK_DIR=$(mktemp -d /tmp/socks5-gost-download.XXXXXXXX)
     chmod 0700 "$WORK_DIR"
     filename="gost_${GOST_VERSION}_linux_${ARCH}.tar.gz"
-    say "下载并校验 gost v$GOST_VERSION ($ARCH)…"
+    say "[3/4] 下载并校验 gost v$GOST_VERSION ($ARCH)…"
     curl --proto '=https' --proto-redir '=https' -fL --retry 3 --connect-timeout 15 --max-time 300 \
         "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/${filename}" -o "$WORK_DIR/archive.tar.gz"
     verify_archive "$WORK_DIR/archive.tar.gz" "$(asset_hash "$ARCH")" || die 'SHA-256 校验失败，未安装程序。'
@@ -293,6 +301,7 @@ read_password() {
     if [ -z "$PASSWORD" ]; then
         PASSWORD=$(generate_password)
         GENERATED_PASSWORD=1
+        say '随机密码已生成，将在安装成功后显示。'
     fi
 }
 
@@ -355,12 +364,14 @@ install_proxy() {
         PASSWORD=$(cat "$PASSWORD_FILE")
     else read_password; fi
     validate_password "$PASSWORD" || die '密码需 12–128 位 ASCII 可见字符，不含空格、双引号或反斜杠。'
+    say '[1/4] 账号设置已确认，正在检查安装环境…'
     require_platform
     ARCH=$(map_arch "$(uname -m)") || die '支持 x86_64、aarch64、armv7l、i386/i686。'
     assert_clean_install
     install_dependencies
     [ -z "$(ss -H -lntu "sport = :$PORT")" ] || die "端口 $PORT 已被占用。"
     download_binary
+    say '[4/4] 正在创建服务账户、保存配置并启动 SOCKS5…'
     create_account
     umask 077
     publish_install
