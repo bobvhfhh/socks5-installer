@@ -52,4 +52,7 @@ fi
 [ ! -e /usr/local/bin/socks5-gost ]
 sh install.sh uninstall --yes
 [ ! -e /etc/socks5-gost ]
+python3 tests/interactive_install.py
+python3 tests/smoke.py
+sh install.sh uninstall --yes
 echo 'PASS install, auth, duplicate protection, permissions, restart, backup, restore and partial uninstall'

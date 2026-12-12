@@ -273,15 +273,27 @@ start_service() {
     die '服务未通过启动检查；运行 logs 查看原因，修复后 restart。'
 }
 
+generate_password() {
+    random_bytes=$(od -An -N16 -tx1 /dev/urandom) || die '无法读取系统随机源。'
+    random_password=$(printf '%s' "$random_bytes" | tr -d ' \n')
+    [ "${#random_password}" -eq 32 ] || die '随机密码生成失败。'
+    case "$random_password" in *[!0-9a-f]*) die '随机密码格式异常。' ;; esac
+    printf '%s\n' "$random_password"
+}
+
 read_password() {
     [ -r /dev/tty ] || die '没有交互终端；请传 --password-file。'
-    printf '密码（12–128 位，不回显）: ' >/dev/tty
+    printf '密码（回车随机生成，或输入 12–128 位密码，不回显）: ' >/dev/tty
     TTY_STATE=$(stty -g </dev/tty)
     stty -echo </dev/tty
     IFS= read -r PASSWORD </dev/tty || die '读取密码失败。'
     stty "$TTY_STATE" </dev/tty
     TTY_STATE=
     printf '\n' >/dev/tty
+    if [ -z "$PASSWORD" ]; then
+        PASSWORD=$(generate_password)
+        GENERATED_PASSWORD=1
+    fi
 }
 
 publish_install() {
@@ -304,7 +316,6 @@ publish_install() {
     chown root:"$SERVICE" "$publish_dir"
     chmod 0750 "$publish_dir"
     mv -T "$publish_dir" "$CONFIG_DIR"
-    unset PASSWORD
     install -m 0755 -o root -g root "$WORK_DIR/gost" "$BIN"
 }
 
@@ -319,7 +330,7 @@ ensure_backup_parent() {
 }
 
 install_proxy() {
-    BIND=0.0.0.0; PORT=1080; USERNAME=; PASSWORD=; PASSWORD_FILE=
+    BIND=0.0.0.0; PORT=1080; USERNAME=; PASSWORD=; PASSWORD_FILE=; GENERATED_PASSWORD=0
     while [ "$#" -gt 0 ]; do
         [ "$#" -ge 2 ] || die "参数缺少值：$1"
         case "$1" in
@@ -334,8 +345,9 @@ install_proxy() {
     validate_port "$PORT" || die '端口范围为 1024–65535，不能有前导零。'
     validate_bind "$BIND" || die '监听地址必须为数字 IPv4 或 IPv6 地址（不加方括号）。'
     if [ -z "$USERNAME" ] && [ -t 0 ]; then
-        printf '用户名: '; IFS= read -r USERNAME
+        printf '用户名（默认 admin，回车使用）: '; IFS= read -r USERNAME
     fi
+    USERNAME=${USERNAME:-admin}
     validate_user "$USERNAME" || die '用户名需为 1–32 位字母、数字、点、下划线或短横线。'
     if [ -n "$PASSWORD_FILE" ]; then
         if [ ! -f "$PASSWORD_FILE" ] || [ ! -r "$PASSWORD_FILE" ]; then die '密码文件不可读。'; fi
@@ -354,6 +366,10 @@ install_proxy() {
     publish_install
     start_service
     say "SOCKS5 已启动并启用开机自启：$BIND:$PORT；用户名：$USERNAME"
+    if [ "$GENERATED_PASSWORD" -eq 1 ]; then
+        printf '随机密码：%s\n请保存此密码，用于客户端连接。\n' "$PASSWORD" >/dev/tty
+    fi
+    unset PASSWORD
     say "请在安全组/防火墙允许 TCP $PORT；NAT 小鸡还需将公网 TCP 端口映射到此端口。"
 }
 
@@ -444,6 +460,7 @@ SOCKS5 安装器（gost v3）
   sh install.sh install [--bind 0.0.0.0] [--port 1080] [--user 用户名] [--password-file 文件]
   sh install.sh status | restart | logs | version | help
   sh install.sh uninstall [--yes]
+用户名默认 admin；交互输入密码时回车可随机生成，安装成功后显示。
 直接运行进入菜单。Debian/Ubuntu 使用 systemd；Alpine 使用 OpenRC。
 EOF
 }

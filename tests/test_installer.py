@@ -51,6 +51,34 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.check("validate_password", value, False)
 
+    def test_generated_password_is_valid_and_changes_between_calls(self):
+        result = run_shell('generate_password; generate_password')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        passwords = result.stdout.splitlines()
+        self.assertEqual(len(passwords), 2)
+        for password in passwords:
+            self.assertRegex(password, r"^[0-9a-f]{32}$")
+            self.check("validate_password", password, True)
+        self.assertNotEqual(passwords[0], passwords[1])
+
+    def test_random_source_failure_does_not_generate_password(self):
+        result = run_shell('od() { return 1; }; generate_password')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_empty_password_file_is_not_replaced_with_random_password(self):
+        parent = ROOT / ".test-artifacts" / secrets.token_hex(8)
+        parent.mkdir(parents=True)
+        password_file = parent / "empty-password"
+        password_file.write_text("")
+        result = run_shell(
+            'require_platform() { echo MUTATED; exit 90; }; '
+            'install_proxy --password-file "$1"', password_file.as_posix(),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("密码需", result.stderr)
+        self.assertNotIn("MUTATED", result.stdout)
+
     def test_bind_requires_numeric_ip(self):
         for value in ("0.0.0.0", "127.0.0.1", "::", "::1", "2001:db8::1"):
             with self.subTest(value=value):
